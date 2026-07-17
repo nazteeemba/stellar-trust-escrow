@@ -94,7 +94,7 @@ use types::{FundPayload, ProposalPayload, ProposalType};
 
 use soroban_sdk::{
     contract, contractimpl, contracttype, panic_with_error, symbol_short, token, Address, BytesN,
-    Env, IntoVal, String, Vec,
+    Env, IntoVal, String, Symbol, Vec,
 };
 use stellar_trust_shared::auth as shared_auth;
 use stellar_trust_shared::{
@@ -1554,6 +1554,33 @@ impl EscrowContract {
         Ok((client_amount, freelancer_amount, collected_fee))
     }
 
+    pub fn set_platform_fee(
+        env: Env,
+        caller: Address,
+        fee_bps: u32,
+    ) -> Result<(), EscrowError> {
+        ContractStorage::require_admin(&env, &caller)?;
+        caller.require_auth();
+        if fee_bps > 1000 {
+            return Err(EscrowError::FeeTooHigh);
+        }
+        StorageManager::set_platform_fee_bps(&env, fee_bps);
+        ContractStorage::bump_instance_ttl(&env);
+        Ok(())
+    }
+
+    pub fn set_treasury(
+        env: Env,
+        caller: Address,
+        address: Address,
+    ) -> Result<(), EscrowError> {
+        ContractStorage::require_admin(&env, &caller)?;
+        caller.require_auth();
+        StorageManager::set_treasury(&env, &address);
+        ContractStorage::bump_instance_ttl(&env);
+        Ok(())
+    }
+
     pub fn set_platform_treasury(
         env: Env,
         caller: Address,
@@ -2737,18 +2764,47 @@ impl EscrowContract {
 
         if timelock_expired {
             // Release funds immediately — timelock not active
+            let fee_bps = StorageManager::get_platform_fee_bps(&env);
+            let mut fee = 0;
+            if fee_bps > 0 {
+                let treasury = match StorageManager::get_treasury(&env) {
+                    Some(t) => t,
+                    None => panic_with_error!(&env, EscrowError::TreasuryNotConfigured),
+                };
+                fee = amount
+                    .checked_mul(i128::from(fee_bps))
+                    .ok_or(EscrowError::E20)?
+                    .checked_div(10_000)
+                    .ok_or(EscrowError::E20)?;
+
+                if fee > 0 {
+                    token::Client::new(&env, &meta.token).transfer(
+                        &env.current_contract_address(),
+                        &treasury,
+                        &fee,
+                    );
+                }
+
+                env.events().publish(
+                    (Symbol::new(&env, "FeeCollected"), escrow_id),
+                    (milestone_id, fee, treasury),
+                );
+            }
+
+            let contractor_amount = amount.checked_sub(fee).ok_or(EscrowError::E20)?;
             token::Client::new(&env, &meta.token).transfer(
                 &env.current_contract_address(),
                 &meta.freelancer,
-                &amount,
+                &contractor_amount,
             );
+
             meta.remaining_balance = meta
                 .remaining_balance
                 .checked_sub(amount)
                 .ok_or(EscrowError::E20)?;
             meta.released_count = meta.released_count.checked_add(1).ok_or(EscrowError::E20)?;
             milestone.status = MS_RELEASED;
-            events::emit_funds_released(&env, escrow_id, &meta.freelancer, amount);
+            events::emit_funds_released(&env, escrow_id, &meta.freelancer, contractor_amount);
         }
 
         ContractStorage::save_milestone(&env, escrow_id, &milestone);
@@ -7575,5 +7631,205 @@ mod tests {
 
         let result = client.try_oracle_resolve_dispute(&escrow_id, &payload, &grace);
         assert!(matches!(result, Err(Ok(EscrowError::E57))));
+    }
+
+    // ── Platform Fee Tests ─────────────────────────────────────────────────────
+
+    #[test]
+    fn test_platform_fee_happy_path() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let client_addr = Address::generate(&env);
+        let freelancer = Address::generate(&env);
+        let treasury = Address::generate(&env);
+
+        let contract_id = env.register_contract(None, crate::EscrowContract);
+        let client = crate::EscrowContractClient::new(&env, &contract_id);
+        client.initialize(&admin);
+
+        // Configure fee and treasury
+        client.set_platform_fee(&admin, &250); // 2.5%
+        client.set_treasury(&admin, &treasury);
+
+        let token_id = env.register_stellar_asset_contract_v2(admin.clone()).address();
+        let sac = token::StellarAssetClient::new(&env, &token_id);
+        
+        let reserve = ContractStorage::reserve_for_entries(1);
+        sac.mint(&client_addr, &(1000_i128 + reserve));
+
+        let escrow_id = client.create_escrow(
+            &client_addr,
+            &freelancer,
+            &token_id,
+            &1000_i128,
+            &BytesN::from_array(&env, &[0u8; 32]),
+            &None,
+            &None,
+            &None,
+            &None,
+            &no_multisig(&env),
+        );
+
+        let mid = client.add_milestone(
+            &client_addr,
+            &escrow_id,
+            &String::from_str(&env, "Milestone 1"),
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &1000_i128,
+        );
+
+        client.submit_milestone(&freelancer, &escrow_id, &mid);
+
+        // Approve milestone: 250 bps of 1000 XLM is 25 XLM fee, 975 XLM contractor
+        client.approve_milestone(&client_addr, &escrow_id, &mid);
+
+        let token_client = token::Client::new(&env, &token_id);
+        assert_eq!(token_client.balance(&treasury), 25_i128);
+        assert_eq!(token_client.balance(&freelancer), 975_i128);
+
+        // Verify event was emitted
+        let events = env.events().all();
+        let mut has_fee_event = false;
+        for event in events.iter() {
+            let topics = event.1;
+            if topics.len() >= 2 {
+                if let Ok(sym) = Symbol::try_from_val(&env, &topics.get_unchecked(0)) {
+                    if sym == Symbol::new(&env, "FeeCollected") {
+                        has_fee_event = true;
+                        let (m_id, fee, t_addr): (u32, i128, Address) = soroban_sdk::FromVal::from_val(&env, &event.2);
+                        assert_eq!(m_id, mid);
+                        assert_eq!(fee, 25_i128);
+                        assert_eq!(t_addr, treasury);
+                    }
+                }
+            }
+        }
+        assert!(has_fee_event, "FeeCollected event not emitted");
+    }
+
+    #[test]
+    fn test_platform_fee_rounding() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let client_addr = Address::generate(&env);
+        let freelancer = Address::generate(&env);
+        let treasury = Address::generate(&env);
+
+        let contract_id = env.register_contract(None, crate::EscrowContract);
+        let client = crate::EscrowContractClient::new(&env, &contract_id);
+        client.initialize(&admin);
+
+        client.set_platform_fee(&admin, &1); // 1 bps
+        client.set_treasury(&admin, &treasury);
+
+        let token_id = env.register_stellar_asset_contract_v2(admin.clone()).address();
+        let sac = token::StellarAssetClient::new(&env, &token_id);
+        
+        let reserve = ContractStorage::reserve_for_entries(1);
+        sac.mint(&client_addr, &(1_i128 + reserve));
+
+        let escrow_id = client.create_escrow(
+            &client_addr,
+            &freelancer,
+            &token_id,
+            &1_i128,
+            &BytesN::from_array(&env, &[0u8; 32]),
+            &None,
+            &None,
+            &None,
+            &None,
+            &no_multisig(&env),
+        );
+
+        let mid = client.add_milestone(
+            &client_addr,
+            &escrow_id,
+            &String::from_str(&env, "Milestone 1"),
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &1_i128,
+        );
+
+        client.submit_milestone(&freelancer, &escrow_id, &mid);
+
+        // Approve milestone: 1 bps of 1 strooplet is 0.0001 (rounds to 0 fee), contractor receives 1 strooplet
+        client.approve_milestone(&client_addr, &escrow_id, &mid);
+
+        let token_client = token::Client::new(&env, &token_id);
+        assert_eq!(token_client.balance(&treasury), 0_i128);
+        assert_eq!(token_client.balance(&freelancer), 1_i128);
+    }
+
+    #[test]
+    fn test_set_platform_fee_validation() {
+        let (env, admin, _, client) = setup();
+        client.initialize(&admin);
+
+        // fee_bps > 1000 should panic with FeeTooHigh
+        let result = client.try_set_platform_fee(&admin, &1001);
+        assert!(matches!(result, Err(Ok(EscrowError::FeeTooHigh))));
+    }
+
+    #[test]
+    fn test_platform_fee_treasury_not_configured() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let client_addr = Address::generate(&env);
+        let freelancer = Address::generate(&env);
+
+        let contract_id = env.register_contract(None, crate::EscrowContract);
+        let client = crate::EscrowContractClient::new(&env, &contract_id);
+        client.initialize(&admin);
+
+        client.set_platform_fee(&admin, &250);
+        // Do not configure treasury
+
+        let token_id = env.register_stellar_asset_contract_v2(admin.clone()).address();
+        let sac = token::StellarAssetClient::new(&env, &token_id);
+        
+        let reserve = ContractStorage::reserve_for_entries(1);
+        sac.mint(&client_addr, &(1000_i128 + reserve));
+
+        let escrow_id = client.create_escrow(
+            &client_addr,
+            &freelancer,
+            &token_id,
+            &1000_i128,
+            &BytesN::from_array(&env, &[0u8; 32]),
+            &None,
+            &None,
+            &None,
+            &None,
+            &no_multisig(&env),
+        );
+
+        let mid = client.add_milestone(
+            &client_addr,
+            &escrow_id,
+            &String::from_str(&env, "Milestone 1"),
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &1000_i128,
+        );
+
+        client.submit_milestone(&freelancer, &escrow_id, &mid);
+
+        // Approve milestone: should panic with TreasuryNotConfigured
+        let result = client.try_approve_milestone(&client_addr, &escrow_id, &mid);
+        assert!(matches!(result, Err(Ok(EscrowError::TreasuryNotConfigured))));
+    }
+
+    #[test]
+    fn test_set_platform_fee_unauthorized() {
+        let (env, admin, _, client) = setup();
+        client.initialize(&admin);
+        let non_admin = Address::generate(&env);
+
+        let result = client.try_set_platform_fee(&non_admin, &250);
+        assert!(matches!(result, Err(Ok(EscrowError::Unauthorized))));
     }
 }

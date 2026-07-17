@@ -63,8 +63,15 @@ pub enum EcErr {
     OracleStaleFeed = 67,
     OracleInvalidPrice = 68,
     OraclePriceConversionFailed = 69,
+    FeeTooHigh = 70,
+    TreasuryNotConfigured = 71,
+}
+
+impl EcErr {
+    pub const Unauthorized: EcErr = EcErr::E4;
 }
 
 /// Backward-compatible alias — existing code imports `EscrowError`; the oracle
 /// refactor renamed the enum to `EcErr` without updating call sites.
 pub type EscrowError = EcErr;
+pub type ContractError = EcErr;

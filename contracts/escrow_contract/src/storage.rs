@@ -46,6 +46,8 @@ pub const MAX_MIGRATION_BATCH: u32 = 20;
 pub enum StorageKey {
     /// Current storage version - value: u32
     Version,
+    PlatformFeeBps,
+    Treasury,
 }
 
 /// Legacy v1 escrow state format for migration reference.
@@ -275,6 +277,31 @@ impl StorageManager {
     pub fn init_version(env: &Env) {
         // Set initial version to current - no migration needed on fresh deploy
         Self::set_version(env, STORAGE_VERSION);
+    }
+
+    pub fn get_platform_fee_bps(env: &Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&StorageKey::PlatformFeeBps)
+            .unwrap_or(0_u32)
+    }
+
+    pub fn set_platform_fee_bps(env: &Env, fee_bps: u32) {
+        env.storage()
+            .instance()
+            .set(&StorageKey::PlatformFeeBps, &fee_bps);
+    }
+
+    pub fn get_treasury(env: &Env) -> Option<Address> {
+        env.storage()
+            .instance()
+            .get(&StorageKey::Treasury)
+    }
+
+    pub fn set_treasury(env: &Env, address: &Address) {
+        env.storage()
+            .instance()
+            .set(&StorageKey::Treasury, address);
     }
 }
 
